@@ -887,6 +887,12 @@ class ResponseGenerator:
             prompt = self._tokenize(tokenizer, request, args)
 
             # Start the generation context
+            logging.info(
+                f"Tool calling: {tokenizer.has_tool_calling}, "
+                f"parser: {getattr(tokenizer.tool_parser, '__module__', None)}, "
+                f"start: {tokenizer.tool_call_start!r}, "
+                f"end: {tokenizer.tool_call_end!r}"
+            )
             ctx = GenerationContext(
                 has_tool_calling=tokenizer.has_tool_calling,
                 tool_call_start=tokenizer.tool_call_start,
@@ -1833,11 +1839,30 @@ class APIHandler(BaseHTTPRequestHandler):
                     parsed = ctx.tool_parser(t_text, request.tools)
                 except Exception as e:
                     logging.warning(
-                        f"Failed to parse tool call: {e} - raw text: {t_text[:200]}"
+                        f"Failed to parse tool call with "
+                        f"{ctx.tool_parser.__module__}: {e} "
+                        f"- raw text: {t_text[:500]}"
                     )
-                    # Preserve the raw text so it's not silently lost
-                    unparsed_text += t_text
-                    continue
+                    # Try qwen3_coder parser as fallback if not already using it
+                    if "qwen3_coder" not in getattr(
+                        ctx.tool_parser, "__module__", ""
+                    ):
+                        try:
+                            from .tool_parsers import qwen3_coder
+
+                            parsed = qwen3_coder.parse_tool_call(
+                                t_text, request.tools
+                            )
+                            logging.info(
+                                "Fallback qwen3_coder parser succeeded"
+                            )
+                        except Exception:
+                            unparsed_text += t_text
+                            continue
+                    else:
+                        # Preserve the raw text so it's not silently lost
+                        unparsed_text += t_text
+                        continue
                 if isinstance(parsed, list):
                     result.extend(format_tool_call(tc) for tc in parsed)
                 else:
