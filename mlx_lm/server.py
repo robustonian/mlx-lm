@@ -707,11 +707,31 @@ class ResponseGenerator:
                 )
                 self._gen_prompt_len = len(t_with) - len(t_without)
 
+            # Get stored prompt tokens without generation prompt
+            gpl = self._gen_prompt_len
+            stored_no_gp = (
+                cache["prompt_tokens"][:-gpl] if gpl > 0
+                else cache["prompt_tokens"]
+            )
+
             # Tokenize old messages without generation prompt
             old_no_gp = tokenizer.apply_chat_template(
                 messages[:n_old], tools=tools,
                 add_generation_prompt=False, tokenize=True, **template_args,
             )
+
+            # Sanity check: verify this is the same conversation by comparing
+            # token lengths. If the stored and current old-message tokenizations
+            # differ significantly, it's a different conversation.
+            len_diff = abs(len(old_no_gp) - len(stored_no_gp))
+            threshold = max(len(stored_no_gp) * 0.1, 10)
+            if len_diff > threshold:
+                logging.info(
+                    f"Anthropic prompt optimization skipped: conversation mismatch "
+                    f"(stored={len(stored_no_gp)}, current={len(old_no_gp)}, "
+                    f"diff={len_diff})"
+                )
+                return None
 
             # Tokenize full messages with generation prompt
             full = tokenizer.apply_chat_template(
@@ -721,13 +741,6 @@ class ResponseGenerator:
 
             # Compute tail (new content + generation prompt)
             tail = full[len(old_no_gp):]
-
-            # Get stored prompt tokens without generation prompt
-            gpl = self._gen_prompt_len
-            stored_no_gp = (
-                cache["prompt_tokens"][:-gpl] if gpl > 0
-                else cache["prompt_tokens"]
-            )
 
             optimized = list(stored_no_gp) + list(tail)
 
