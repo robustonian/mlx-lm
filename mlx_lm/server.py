@@ -356,6 +356,8 @@ class CompletionRequest:
     messages: List[Any]
     tools: Optional[List[Any]]
     role_mapping: Optional[Dict[str, Any]]
+    _is_anthropic: bool = False
+    _n_messages: int = 0
 
 
 @dataclass
@@ -583,6 +585,8 @@ class ResponseGenerator:
         self._is_distributed = mx.distributed.init().size() > 1
         self._rank = mx.distributed.init().rank()
         self._stop = False
+        self._anthropic_prompt_cache = None
+        self._gen_prompt_len = None
         self._generation_thread = Thread(target=self._generate)
         self._generation_thread.start()
 
@@ -660,6 +664,15 @@ class ResponseGenerator:
                 if args.chat_template_kwargs:
                     chat_template_args = chat_template_args.copy()
                     chat_template_args.update(args.chat_template_kwargs)
+
+                # Anthropic prompt prefix optimization
+                if getattr(request, "_is_anthropic", False):
+                    optimized = self._optimize_anthropic_prompt(
+                        tokenizer, messages, tools, chat_template_args
+                    )
+                    if optimized is not None:
+                        return optimized
+
                 return tokenizer.apply_chat_template(
                     messages,
                     tools=tools,
@@ -671,6 +684,61 @@ class ResponseGenerator:
                 return tokenizer.encode(convert_chat(messages, role_mapping))
         else:
             return tokenizer.encode(request.prompt)
+
+    def _optimize_anthropic_prompt(self, tokenizer, messages, tools, template_args):
+        """Reuse stored prompt tokens to ensure KV cache prefix match."""
+        cache = self._anthropic_prompt_cache
+        if cache is None or len(messages) <= cache["n_messages"]:
+            return None
+
+        try:
+            n_old = cache["n_messages"]
+
+            # Compute gen_prompt_len lazily (constant per model)
+            if self._gen_prompt_len is None:
+                test = [{"role": "user", "content": "t"}]
+                t_with = tokenizer.apply_chat_template(
+                    test, tools=tools, add_generation_prompt=True,
+                    tokenize=True, **template_args,
+                )
+                t_without = tokenizer.apply_chat_template(
+                    test, tools=tools, add_generation_prompt=False,
+                    tokenize=True, **template_args,
+                )
+                self._gen_prompt_len = len(t_with) - len(t_without)
+
+            # Tokenize old messages without generation prompt
+            old_no_gp = tokenizer.apply_chat_template(
+                messages[:n_old], tools=tools,
+                add_generation_prompt=False, tokenize=True, **template_args,
+            )
+
+            # Tokenize full messages with generation prompt
+            full = tokenizer.apply_chat_template(
+                messages, tools=tools,
+                add_generation_prompt=True, tokenize=True, **template_args,
+            )
+
+            # Compute tail (new content + generation prompt)
+            tail = full[len(old_no_gp):]
+
+            # Get stored prompt tokens without generation prompt
+            gpl = self._gen_prompt_len
+            stored_no_gp = (
+                cache["prompt_tokens"][:-gpl] if gpl > 0
+                else cache["prompt_tokens"]
+            )
+
+            optimized = list(stored_no_gp) + list(tail)
+
+            logging.info(
+                f"Anthropic prompt optimized: reusing {len(stored_no_gp)} stored "
+                f"tokens, {len(tail)} new tokens (was {len(full)} total)"
+            )
+            return optimized
+        except Exception as e:
+            logging.warning(f"Anthropic prompt optimization failed: {e}")
+            return None
 
     def _is_batchable(self, args):
         if not self.model_provider.is_batchable:
@@ -778,6 +846,8 @@ class ResponseGenerator:
                         "cache_key": prompt[:],
                         "rqueue": rqueue,
                         "detokenizer": tokenizer.detokenizer,
+                        "request": request,
+                        "original_prompt": list(prompt),
                     }
                     continue
 
@@ -860,6 +930,12 @@ class ResponseGenerator:
                             self.prompt_cache.insert_cache(
                                 current_model_key, result["cache_key"], r.prompt_cache
                             )
+                            req = result.get("request")
+                            if getattr(req, "_is_anthropic", False):
+                                self._anthropic_prompt_cache = {
+                                    "prompt_tokens": result["original_prompt"],
+                                    "n_messages": req._n_messages,
+                                }
                             del batch_results[r.uid]
 
                         if result["ctx"]._should_stop:
@@ -985,6 +1061,13 @@ class ResponseGenerator:
             self.prompt_cache.insert_cache(
                 self.model_provider.model_key, cache_key, cache
             )
+
+            # Update Anthropic prompt cache for prefix reuse
+            if getattr(request, "_is_anthropic", False):
+                self._anthropic_prompt_cache = {
+                    "prompt_tokens": list(prompt),
+                    "n_messages": request._n_messages,
+                }
 
         except Exception as e:
             rqueue.put(e)
@@ -1694,6 +1777,8 @@ class APIHandler(BaseHTTPRequestHandler):
             messages,
             tools,
             None,
+            _is_anthropic=True,
+            _n_messages=len(messages),
         )
         self.handle_anthropic_completion(request, stop_words)
 
