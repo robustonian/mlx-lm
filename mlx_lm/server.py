@@ -1817,7 +1817,9 @@ class APIHandler(BaseHTTPRequestHandler):
         thinking_block_started = False
 
         def format_tool_call(tool_call):
-            tool_call_id = tool_call.pop("id", None) or str(uuid.uuid4())
+            tool_call_id = tool_call.pop("id", None)
+            if not tool_call_id or not tool_call_id.startswith("toolu_"):
+                tool_call_id = f"toolu_{uuid.uuid4().hex[:24]}"
             tool_call["arguments"] = json.dumps(
                 tool_call["arguments"], ensure_ascii=False
             )
@@ -1993,12 +1995,18 @@ class APIHandler(BaseHTTPRequestHandler):
             for tc in parsed_tools:
                 func = tc.get("function", {})
                 arguments_str = func.get("arguments", "{}")
+                tc_id = tc.get("id", f"toolu_{uuid.uuid4().hex[:24]}")
+                tc_name = func.get("name", "")
+                logging.info(
+                    f"Emitting tool_use block: id={tc_id}, "
+                    f"name={tc_name}, args={arguments_str[:200]}"
+                )
                 self.wfile.write(
                     content_block_start_event(
                         block_index,
                         "tool_use",
-                        id=tc.get("id", ""),
-                        name=func.get("name", ""),
+                        id=tc_id,
+                        name=tc_name,
                     )
                 )
                 self.wfile.write(
@@ -2010,10 +2018,15 @@ class APIHandler(BaseHTTPRequestHandler):
                 self.wfile.flush()
                 block_index += 1
 
+            stop_reason = map_stop_reason(finish_reason)
+            logging.info(
+                f"Anthropic stream done: stop_reason={stop_reason}, "
+                f"tool_count={len(parsed_tools)}, tokens={len(tokens)}"
+            )
             # Send message_delta and message_stop
             self.wfile.write(
                 message_delta_event(
-                    map_stop_reason(finish_reason),
+                    stop_reason,
                     len(tokens),
                 )
             )
@@ -2029,6 +2042,10 @@ class APIHandler(BaseHTTPRequestHandler):
                 self.request_id,
                 tool_calls=parsed_tools,
                 reasoning_text=reasoning_text,
+            )
+            logging.info(
+                f"Anthropic response: stop_reason={response.get('stop_reason')}, "
+                f"content_types={[c['type'] for c in response.get('content', [])]}"
             )
             response_json = json.dumps(response).encode()
             self.send_header("Content-Length", str(len(response_json)))
