@@ -1623,9 +1623,19 @@ class APIHandler(BaseHTTPRequestHandler):
         # Convert Anthropic request to internal format
         messages, tools = convert_anthropic_request(body)
 
-        # Set request parameters
+        # Set request parameters.
+        # Use "default_model" (the --model from CLI) unless the client sends
+        # a model name that is already known to the server.  Anthropic SDK
+        # clients typically send an arbitrary model identifier that does not
+        # correspond to a HuggingFace repo, so falling back avoids a failed
+        # download attempt.
         self.stream = body.get("stream", False)
-        self.requested_model = body.get("model", "default_model")
+        requested = body.get("model", "default_model")
+        model_provider = self.response_generator.model_provider
+        if requested in model_provider.default_model_map or requested == "default_model":
+            self.requested_model = requested
+        else:
+            self.requested_model = "default_model"
         self.requested_draft_model = body.get("draft_model", "default_model")
         self.num_draft_tokens = self.response_generator.cli_args.num_draft_tokens
         self.adapter = None
