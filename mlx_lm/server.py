@@ -1764,11 +1764,51 @@ class APIHandler(BaseHTTPRequestHandler):
         else:
             self._set_completion_headers(200)
 
-        # Tool call tracking
+        # Determine initial reasoning state
+        in_reasoning = False
+        if ctx.has_thinking:
+            for i in range(len(ctx.prompt) - 1, -1, -1):
+                if ctx.prompt[i] == ctx.think_end_id:
+                    break
+                elif ctx.prompt[i] == ctx.think_start_id:
+                    in_reasoning = True
+                    break
+
+        try:
+            self._anthropic_generate_and_respond(
+                ctx, response, request, stop_words,
+                in_reasoning,
+            )
+        except (BrokenPipeError, ConnectionResetError, OSError) as e:
+            logging.warning(f"Client disconnected: {e}")
+            ctx.stop()
+
+    def _anthropic_generate_and_respond(
+        self, ctx, response, request, stop_words,
+        in_reasoning,
+    ):
+        from .anthropic_compat import (
+            content_block_delta_event,
+            content_block_start_event,
+            content_block_stop_event,
+            format_anthropic_response,
+            map_stop_reason,
+            message_delta_event,
+            message_stop_event,
+        )
+
         in_tool_call = False
         made_tool_call = False
         tool_calls = []
         tool_text = ""
+        reasoning_text = ""
+        tokens = []
+        text = ""
+        segment = ""
+        finish_reason = "length"
+        block_index = 0
+        text_block_started = False
+        thinking_block_started = False
 
         def format_tool_call(tool_call):
             tool_call_id = tool_call.pop("id", None) or str(uuid.uuid4())
@@ -1786,34 +1826,18 @@ class APIHandler(BaseHTTPRequestHandler):
                 return []
             result = []
             for t_text in tool_calls:
-                parsed = ctx.tool_parser(t_text, request.tools)
+                if not t_text or not t_text.strip():
+                    continue
+                try:
+                    parsed = ctx.tool_parser(t_text, request.tools)
+                except Exception as e:
+                    logging.warning(f"Failed to parse tool call: {e}")
+                    continue
                 if isinstance(parsed, list):
                     result.extend(format_tool_call(tc) for tc in parsed)
                 else:
                     result.append(format_tool_call(parsed))
             return result
-
-        # Reasoning state
-        in_reasoning = False
-        if ctx.has_thinking:
-            for i in range(len(ctx.prompt) - 1, -1, -1):
-                if ctx.prompt[i] == ctx.think_end_id:
-                    break
-                elif ctx.prompt[i] == ctx.think_start_id:
-                    in_reasoning = True
-                    break
-        reasoning_text = ""
-
-        # Generation state
-        tokens = []
-        text = ""
-        segment = ""
-        finish_reason = "length"
-
-        # Streaming block state
-        block_index = 0
-        text_block_started = False
-        thinking_block_started = False
 
         for gen in response:
             logging.debug(gen.text)
