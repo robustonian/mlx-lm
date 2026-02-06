@@ -1823,21 +1823,26 @@ class APIHandler(BaseHTTPRequestHandler):
 
         def parse_tools(tool_calls):
             if not tool_calls:
-                return []
+                return [], ""
             result = []
+            unparsed_text = ""
             for t_text in tool_calls:
                 if not t_text or not t_text.strip():
                     continue
                 try:
                     parsed = ctx.tool_parser(t_text, request.tools)
                 except Exception as e:
-                    logging.warning(f"Failed to parse tool call: {e}")
+                    logging.warning(
+                        f"Failed to parse tool call: {e} - raw text: {t_text[:200]}"
+                    )
+                    # Preserve the raw text so it's not silently lost
+                    unparsed_text += t_text
                     continue
                 if isinstance(parsed, list):
                     result.extend(format_tool_call(tc) for tc in parsed)
                 else:
                     result.append(format_tool_call(parsed))
-            return result
+            return result, unparsed_text
 
         for gen in response:
             logging.debug(gen.text)
@@ -1929,7 +1934,30 @@ class APIHandler(BaseHTTPRequestHandler):
             if gen.finish_reason is not None:
                 finish_reason = gen.finish_reason
 
+        # Parse tool calls; recover unparsed text so it isn't silently lost
+        parsed_tools, unparsed_tool_text = parse_tools(tool_calls)
+        if unparsed_tool_text:
+            text += unparsed_tool_text
+            segment += unparsed_tool_text
+
+        # If all tool calls failed to parse, revert stop_reason to "stop"
+        if finish_reason == "tool_calls" and not parsed_tools:
+            finish_reason = "stop"
+
         if self.stream:
+            # If there's remaining text (including recovered tool text), emit it
+            if segment and not text_block_started:
+                self.wfile.write(
+                    content_block_start_event(block_index, "text")
+                )
+                self.wfile.flush()
+                text_block_started = True
+            if segment and text_block_started:
+                self.wfile.write(
+                    content_block_delta_event(block_index, "text_delta", segment)
+                )
+                self.wfile.flush()
+
             # Close any open text block
             if text_block_started:
                 self.wfile.write(content_block_stop_event(block_index))
@@ -1937,7 +1965,6 @@ class APIHandler(BaseHTTPRequestHandler):
                 block_index += 1
 
             # Emit tool_use blocks (buffered)
-            parsed_tools = parse_tools(tool_calls)
             for tc in parsed_tools:
                 func = tc.get("function", {})
                 arguments_str = func.get("arguments", "{}")
@@ -1975,7 +2002,7 @@ class APIHandler(BaseHTTPRequestHandler):
                 len(tokens),
                 self.requested_model,
                 self.request_id,
-                tool_calls=parse_tools(tool_calls),
+                tool_calls=parsed_tools,
                 reasoning_text=reasoning_text,
             )
             response_json = json.dumps(response).encode()
