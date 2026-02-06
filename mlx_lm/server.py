@@ -1037,6 +1037,9 @@ class APIHandler(BaseHTTPRequestHandler):
         """
         Respond to a POST request from a client.
         """
+        # Strip query parameters from path for routing
+        path = self.path.split("?")[0]
+
         request_factories = {
             "/v1/completions": self.handle_text_completions,
             "/v1/chat/completions": self.handle_chat_completions,
@@ -1045,7 +1048,7 @@ class APIHandler(BaseHTTPRequestHandler):
 
         valid_paths = set(request_factories.keys()) | {"/v1/messages"}
 
-        if self.path not in valid_paths:
+        if path not in valid_paths:
             self._set_completion_headers(404)
             self.end_headers()
             self.wfile.write(b"Not Found")
@@ -1072,7 +1075,7 @@ class APIHandler(BaseHTTPRequestHandler):
         ), f"Request should be dict, but got {type(self.body)}"
 
         # Handle Anthropic Messages API endpoint
-        if self.path == "/v1/messages":
+        if path == "/v1/messages":
             self.handle_anthropic_messages()
             return
 
@@ -1113,7 +1116,7 @@ class APIHandler(BaseHTTPRequestHandler):
         stop_words = [stop_words] if isinstance(stop_words, str) else stop_words
 
         # Create the completion request
-        request = request_factories[self.path]()
+        request = request_factories[path]()
         self.handle_completion(request, stop_words)
 
     def validate_model_parameters(self):
