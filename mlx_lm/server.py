@@ -755,6 +755,16 @@ class ResponseGenerator:
                     )
                     if cache is None:
                         cache = make_prompt_cache(self.model_provider.model)
+                        logging.info(
+                            f"KV cache miss (batched): processing full prompt "
+                            f"({len(prompt)} tokens)"
+                        )
+                    else:
+                        cached_tokens = len(prompt) - len(rest)
+                        logging.info(
+                            f"KV cache hit (batched): {cached_tokens}/{len(prompt)} "
+                            f"tokens cached, {len(rest)} tokens to process"
+                        )
 
                     (uid,) = batch_generator.insert(
                         [rest],
@@ -926,8 +936,17 @@ class ResponseGenerator:
             cache_key = prompt[:]
             if cache is None:
                 cache = make_prompt_cache(self.model_provider.model)
+                logging.info(
+                    f"KV cache miss: processing full prompt ({len(prompt)} tokens)"
+                )
                 if self.model_provider.draft_model is not None:
                     cache += make_prompt_cache(self.model_provider.draft_model)
+            else:
+                cached_tokens = len(prompt) - len(rest)
+                logging.info(
+                    f"KV cache hit: {cached_tokens}/{len(prompt)} tokens cached, "
+                    f"{len(rest)} tokens to process"
+                )
 
             # Process the prompt and generate tokens
             for gen in stream_generate(
