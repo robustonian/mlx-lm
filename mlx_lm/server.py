@@ -1043,7 +1043,9 @@ class APIHandler(BaseHTTPRequestHandler):
             "/chat/completions": self.handle_chat_completions,
         }
 
-        if self.path not in request_factories:
+        valid_paths = set(request_factories.keys()) | {"/v1/messages"}
+
+        if self.path not in valid_paths:
             self._set_completion_headers(404)
             self.end_headers()
             self.wfile.write(b"Not Found")
@@ -1068,6 +1070,11 @@ class APIHandler(BaseHTTPRequestHandler):
         assert isinstance(
             self.body, dict
         ), f"Request should be dict, but got {type(self.body)}"
+
+        # Handle Anthropic Messages API endpoint
+        if self.path == "/v1/messages":
+            self.handle_anthropic_messages()
+            return
 
         # Extract request parameters from the body
         self.stream = self.body.get("stream", False)
@@ -1584,6 +1591,361 @@ class APIHandler(BaseHTTPRequestHandler):
             None,
             None,
         )
+
+    def handle_anthropic_messages(self):
+        """
+        Handle an Anthropic Messages API request (POST /v1/messages).
+        """
+        from .anthropic_compat import (
+            convert_anthropic_request,
+            convert_anthropic_tools,
+            format_anthropic_error,
+        )
+
+        body = self.body
+
+        # max_tokens is required in Anthropic API
+        if "max_tokens" not in body:
+            self._set_completion_headers(400)
+            self.end_headers()
+            self.wfile.write(
+                json.dumps(
+                    format_anthropic_error(
+                        "invalid_request_error", "max_tokens is required"
+                    )
+                ).encode()
+            )
+            return
+
+        # Convert Anthropic request to internal format
+        messages, tools = convert_anthropic_request(body)
+
+        # Set request parameters
+        self.stream = body.get("stream", False)
+        self.requested_model = body.get("model", "default_model")
+        self.requested_draft_model = body.get("draft_model", "default_model")
+        self.num_draft_tokens = self.response_generator.cli_args.num_draft_tokens
+        self.adapter = None
+        self.max_tokens = body["max_tokens"]
+        self.temperature = body.get(
+            "temperature", self.response_generator.cli_args.temp
+        )
+        self.top_p = body.get("top_p", self.response_generator.cli_args.top_p)
+        self.top_k = body.get("top_k", self.response_generator.cli_args.top_k)
+        self.min_p = self.response_generator.cli_args.min_p
+        self.repetition_penalty = 0.0
+        self.repetition_context_size = 20
+        self.xtc_probability = 0.0
+        self.xtc_threshold = 0.0
+        self.logit_bias = None
+        self.logprobs = False
+        self.top_logprobs = -1
+        self.seed = None
+        self.chat_template_kwargs = None
+        self.stream_options = None
+        self.validate_model_parameters()
+
+        # Get stop sequences (Anthropic uses "stop_sequences" instead of "stop")
+        stop_words = body.get("stop_sequences", [])
+
+        # Create the completion request
+        self.request_id = f"msg_{uuid.uuid4().hex}"
+        request = CompletionRequest(
+            "chat",
+            "",
+            messages,
+            tools,
+            None,
+        )
+        self.handle_anthropic_completion(request, stop_words)
+
+    def handle_anthropic_completion(
+        self, request: CompletionRequest, stop_words: List[str]
+    ):
+        """
+        Generate a response and send it in Anthropic Messages API format.
+        """
+        from .anthropic_compat import (
+            content_block_delta_event,
+            content_block_start_event,
+            content_block_stop_event,
+            format_anthropic_response,
+            map_stop_reason,
+            message_delta_event,
+            message_start_event,
+            message_stop_event,
+            ping_event,
+        )
+
+        args = GenerationArguments(
+            model=ModelDescription(
+                model=self.requested_model,
+                draft=self.requested_draft_model,
+                adapter=self.adapter,
+            ),
+            sampling=SamplingArguments(
+                temperature=self.temperature,
+                top_p=self.top_p,
+                top_k=self.top_k,
+                min_p=self.min_p,
+                xtc_probability=self.xtc_probability,
+                xtc_threshold=self.xtc_threshold,
+            ),
+            logits=LogitsProcessorArguments(
+                logit_bias=self.logit_bias,
+                repetition_penalty=self.repetition_penalty,
+                repetition_context_size=self.repetition_context_size,
+            ),
+            stop_words=stop_words,
+            max_tokens=self.max_tokens,
+            num_draft_tokens=self.num_draft_tokens,
+            logprobs=self.logprobs,
+            top_logprobs=self.top_logprobs,
+            seed=self.seed,
+            chat_template_kwargs=self.chat_template_kwargs,
+        )
+
+        # Keepalive callback
+        def keepalive_callback(processed_tokens, total_tokens):
+            logging.info(
+                f"Prompt processing progress: {processed_tokens}/{total_tokens}"
+            )
+            if self.stream:
+                try:
+                    self.wfile.write(ping_event())
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+
+        # Create the token generator
+        try:
+            ctx, response = self.response_generator.generate(
+                request,
+                args,
+                progress_callback=keepalive_callback,
+            )
+        except Exception as e:
+            from .anthropic_compat import format_anthropic_error
+
+            self._set_completion_headers(404)
+            self.end_headers()
+            self.wfile.write(
+                json.dumps(format_anthropic_error("api_error", str(e))).encode()
+            )
+            return
+
+        # Prepare the headers
+        if self.stream:
+            self._set_stream_headers(200)
+            self.end_headers()
+
+            # Send message_start
+            self.wfile.write(
+                message_start_event(
+                    self.requested_model,
+                    self.request_id,
+                    len(ctx.prompt),
+                )
+            )
+            self.wfile.flush()
+        else:
+            self._set_completion_headers(200)
+
+        # Tool call tracking
+        in_tool_call = False
+        made_tool_call = False
+        tool_calls = []
+        tool_text = ""
+
+        def format_tool_call(tool_call):
+            tool_call_id = tool_call.pop("id", None) or str(uuid.uuid4())
+            tool_call["arguments"] = json.dumps(
+                tool_call["arguments"], ensure_ascii=False
+            )
+            return {
+                "function": tool_call,
+                "type": "function",
+                "id": tool_call_id,
+            }
+
+        def parse_tools(tool_calls):
+            if not tool_calls:
+                return []
+            result = []
+            for t_text in tool_calls:
+                parsed = ctx.tool_parser(t_text, request.tools)
+                if isinstance(parsed, list):
+                    result.extend(format_tool_call(tc) for tc in parsed)
+                else:
+                    result.append(format_tool_call(parsed))
+            return result
+
+        # Reasoning state
+        in_reasoning = False
+        if ctx.has_thinking:
+            for i in range(len(ctx.prompt) - 1, -1, -1):
+                if ctx.prompt[i] == ctx.think_end_id:
+                    break
+                elif ctx.prompt[i] == ctx.think_start_id:
+                    in_reasoning = True
+                    break
+        reasoning_text = ""
+
+        # Generation state
+        tokens = []
+        text = ""
+        segment = ""
+        finish_reason = "length"
+
+        # Streaming block state
+        block_index = 0
+        text_block_started = False
+        thinking_block_started = False
+
+        for gen in response:
+            logging.debug(gen.text)
+
+            # Gather the text in tool calling or text variables
+            if in_reasoning:
+                if gen.text == ctx.think_end:
+                    in_reasoning = False
+                    # Close thinking block in stream
+                    if self.stream and thinking_block_started:
+                        self.wfile.write(content_block_stop_event(block_index))
+                        self.wfile.flush()
+                        block_index += 1
+                        thinking_block_started = False
+                else:
+                    reasoning_text += gen.text
+                    if self.stream:
+                        if not thinking_block_started:
+                            self.wfile.write(
+                                content_block_start_event(block_index, "thinking")
+                            )
+                            self.wfile.flush()
+                            thinking_block_started = True
+                        self.wfile.write(
+                            content_block_delta_event(
+                                block_index, "thinking_delta", gen.text
+                            )
+                        )
+                        self.wfile.flush()
+            elif ctx.has_tool_calling and gen.text == ctx.tool_call_start:
+                made_tool_call = True
+                in_tool_call = True
+                # Close text block before tool calls
+                if self.stream and text_block_started:
+                    self.wfile.write(content_block_stop_event(block_index))
+                    self.wfile.flush()
+                    block_index += 1
+                    text_block_started = False
+            elif in_tool_call:
+                if gen.text == ctx.tool_call_end:
+                    tool_calls.append(tool_text)
+                    tool_text = ""
+                    in_tool_call = False
+                else:
+                    tool_text += gen.text
+            else:
+                text += gen.text
+                segment += gen.text
+
+            tokens.append(gen.token)
+
+            # Check stopping criteria
+            stop_condition = stopping_criteria(
+                tokens,
+                ctx.eos_token_ids,
+                ctx.stop_token_sequences,
+                stop_words,
+            )
+            if stop_condition.stop_met:
+                finish_reason = "tool_calls" if made_tool_call else "stop"
+                ctx.stop()
+                tokens = tokens[: len(tokens) - stop_condition.trim_length]
+                text = text[: len(text) - stop_condition.trim_text_length]
+                segment = ""
+                break
+
+            if self.stream and not in_tool_call and not in_reasoning:
+                # Wait if tokens overlap with a stop sequence
+                if any(
+                    (
+                        sequence_overlap(tokens, sequence)
+                        for sequence in ctx.stop_token_sequences
+                    )
+                ):
+                    continue
+                elif segment:
+                    if not text_block_started:
+                        self.wfile.write(
+                            content_block_start_event(block_index, "text")
+                        )
+                        self.wfile.flush()
+                        text_block_started = True
+                    self.wfile.write(
+                        content_block_delta_event(block_index, "text_delta", segment)
+                    )
+                    self.wfile.flush()
+                    segment = ""
+
+            if gen.finish_reason is not None:
+                finish_reason = gen.finish_reason
+
+        if self.stream:
+            # Close any open text block
+            if text_block_started:
+                self.wfile.write(content_block_stop_event(block_index))
+                self.wfile.flush()
+                block_index += 1
+
+            # Emit tool_use blocks (buffered)
+            parsed_tools = parse_tools(tool_calls)
+            for tc in parsed_tools:
+                func = tc.get("function", {})
+                arguments_str = func.get("arguments", "{}")
+                self.wfile.write(
+                    content_block_start_event(
+                        block_index,
+                        "tool_use",
+                        id=tc.get("id", ""),
+                        name=func.get("name", ""),
+                    )
+                )
+                self.wfile.write(
+                    content_block_delta_event(
+                        block_index, "input_json_delta", arguments_str
+                    )
+                )
+                self.wfile.write(content_block_stop_event(block_index))
+                self.wfile.flush()
+                block_index += 1
+
+            # Send message_delta and message_stop
+            self.wfile.write(
+                message_delta_event(
+                    map_stop_reason(finish_reason),
+                    len(tokens),
+                )
+            )
+            self.wfile.write(message_stop_event())
+            self.wfile.flush()
+        else:
+            response = format_anthropic_response(
+                text,
+                finish_reason,
+                len(ctx.prompt),
+                len(tokens),
+                self.requested_model,
+                self.request_id,
+                tool_calls=parse_tools(tool_calls),
+                reasoning_text=reasoning_text,
+            )
+            response_json = json.dumps(response).encode()
+            self.send_header("Content-Length", str(len(response_json)))
+            self.end_headers()
+            self.wfile.write(response_json)
+            self.wfile.flush()
 
     def do_GET(self):
         """

@@ -128,6 +128,56 @@ curl localhost:8080/v1/chat/completions \
     - `completion_tokens`: The number of tokens generated.
     - `total_tokens`: The total number of tokens, i.e. the sum of the above two fields.
 
+### Anthropic Messages API
+
+The server also supports the [Anthropic Messages
+API](https://docs.anthropic.com/en/api/messages) at `/v1/messages`. This
+allows you to use the Anthropic Python SDK as a client:
+
+```python
+from anthropic import Anthropic
+
+client = Anthropic(api_key="not-needed", base_url="http://localhost:8080")
+message = client.messages.create(
+    model="mlx-community/Mistral-7B-Instruct-v0.3-4bit",
+    max_tokens=256,
+    messages=[{"role": "user", "content": "Say this is a test!"}],
+)
+print(message.content[0].text)
+```
+
+Or with streaming:
+
+```python
+with client.messages.stream(
+    model="mlx-community/Mistral-7B-Instruct-v0.3-4bit",
+    max_tokens=256,
+    messages=[{"role": "user", "content": "Say this is a test!"}],
+) as stream:
+    for text in stream.text_stream:
+        print(text, end="", flush=True)
+```
+
+Or with `curl`:
+
+```shell
+curl localhost:8080/v1/messages \
+  -H "Content-Type: application/json" \
+  -d '{
+     "model": "default_model",
+     "max_tokens": 256,
+     "messages": [{"role": "user", "content": "Say this is a test!"}]
+   }'
+```
+
+The endpoint supports the following Anthropic-specific features:
+
+- `system` as a top-level parameter (string or content blocks)
+- `stop_sequences` for custom stop sequences
+- `tools` with Anthropic tool format (`input_schema` instead of `parameters`)
+- Streaming with named SSE events (`message_start`, `content_block_delta`, etc.)
+- Thinking/reasoning content blocks
+
 ### List Models
 
 Use the `v1/models` endpoint to list available models:
