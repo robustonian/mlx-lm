@@ -585,8 +585,7 @@ class ResponseGenerator:
         self._is_distributed = mx.distributed.init().size() > 1
         self._rank = mx.distributed.init().rank()
         self._stop = False
-        self._anthropic_prompt_cache = None
-        self._gen_prompt_len = None
+        self._anthropic_prompt_caches = {}  # fingerprint -> cache entry
         self._generation_thread = Thread(target=self._generate)
         self._generation_thread.start()
 
@@ -686,67 +685,77 @@ class ResponseGenerator:
             return tokenizer.encode(request.prompt)
 
     def _optimize_anthropic_prompt(self, tokenizer, messages, tools, template_args):
-        """Reuse stored prompt tokens to ensure KV cache prefix match."""
-        cache = self._anthropic_prompt_cache
-        if cache is None or len(messages) <= cache["n_messages"]:
+        """Reuse stored cache key as prefix to guarantee KV cache hit.
+
+        The trie stores cache entries at the full cache_key (prompt + gen tokens).
+        By using cache_key as the prefix of the optimized prompt, the trie walk
+        finds the entry via the 'shorter' path, which always works regardless
+        of whether the model cache supports trimming.
+
+        Uses a fingerprint (first 50 tokens) to support multiple concurrent
+        conversations without cache eviction.
+        """
+        if not self._anthropic_prompt_caches:
             return None
 
         try:
-            n_old = cache["n_messages"]
-
-            # Compute gen_prompt_len lazily (constant per model)
-            if self._gen_prompt_len is None:
-                test = [{"role": "user", "content": "t"}]
-                t_with = tokenizer.apply_chat_template(
-                    test, tools=tools, add_generation_prompt=True,
-                    tokenize=True, **template_args,
-                )
-                t_without = tokenizer.apply_chat_template(
-                    test, tools=tools, add_generation_prompt=False,
-                    tokenize=True, **template_args,
-                )
-                self._gen_prompt_len = len(t_with) - len(t_without)
-
-            # Get stored prompt tokens without generation prompt
-            gpl = self._gen_prompt_len
-            stored_no_gp = (
-                cache["prompt_tokens"][:-gpl] if gpl > 0
-                else cache["prompt_tokens"]
-            )
-
-            # Tokenize old messages without generation prompt
-            old_no_gp = tokenizer.apply_chat_template(
-                messages[:n_old], tools=tools,
-                add_generation_prompt=False, tokenize=True, **template_args,
-            )
-
-            # Sanity check: verify this is the same conversation by comparing
-            # token lengths. If the stored and current old-message tokenizations
-            # differ significantly, it's a different conversation.
-            len_diff = abs(len(old_no_gp) - len(stored_no_gp))
-            threshold = max(len(stored_no_gp) * 0.1, 10)
-            if len_diff > threshold:
-                logging.info(
-                    f"Anthropic prompt optimization skipped: conversation mismatch "
-                    f"(stored={len(stored_no_gp)}, current={len(old_no_gp)}, "
-                    f"diff={len_diff})"
-                )
-                return None
-
-            # Tokenize full messages with generation prompt
+            # Tokenize full prompt (needed for fingerprint and fallback)
             full = tokenizer.apply_chat_template(
                 messages, tools=tools,
                 add_generation_prompt=True, tokenize=True, **template_args,
             )
 
-            # Compute tail (new content + generation prompt)
-            tail = full[len(old_no_gp):]
+            # Look up cache by conversation fingerprint
+            fp = tuple(full[:50])
+            cache = self._anthropic_prompt_caches.get(fp)
+            if cache is None or len(messages) <= cache["n_messages"]:
+                return None
 
-            optimized = list(stored_no_gp) + list(tail)
+            n_old = cache["n_messages"]
+            cache_key = cache["cache_key"]
+            prompt_len = cache["prompt_len"]
+
+            # Sanity check: verify conversation continuity
+            old_no_gp = tokenizer.apply_chat_template(
+                messages[:n_old], tools=tools,
+                add_generation_prompt=False, tokenize=True, **template_args,
+            )
+            len_diff = abs(len(old_no_gp) - prompt_len)
+            threshold = max(prompt_len * 0.1, 10)
+            if len_diff > threshold:
+                logging.info(
+                    f"Anthropic prompt optimization skipped: conversation mismatch "
+                    f"(stored_prompt={prompt_len}, current_old={len(old_no_gp)}, "
+                    f"diff={len_diff})"
+                )
+                return None
+
+            # Tokenize old messages + assistant response (without gen prompt)
+            # This includes the inter-turn separator after the assistant's EOS
+            old_plus_asst = tokenizer.apply_chat_template(
+                messages[:n_old + 1], tools=tools,
+                add_generation_prompt=False, tokenize=True, **template_args,
+            )
+
+            # New content = everything after the assistant response in full prompt
+            new_content = full[len(old_plus_asst):]
+
+            # Find the inter-turn separator tokens that come after the
+            # assistant's stop token in the template rendering.
+            # The stop token is the last token in cache_key (typically EOS).
+            stop_token = cache_key[-1]
+            separator = []
+            for i in range(len(old_plus_asst) - 1, -1, -1):
+                if old_plus_asst[i] == stop_token:
+                    separator = list(old_plus_asst[i + 1 :])
+                    break
+
+            optimized = list(cache_key) + separator + list(new_content)
 
             logging.info(
-                f"Anthropic prompt optimized: reusing {len(stored_no_gp)} stored "
-                f"tokens, {len(tail)} new tokens (was {len(full)} total)"
+                f"Anthropic prompt optimized: reusing {len(cache_key)} cached "
+                f"tokens + {len(separator)} sep + {len(new_content)} new "
+                f"(was {len(full)} total)"
             )
             return optimized
         except Exception as e:
@@ -945,10 +954,16 @@ class ResponseGenerator:
                             )
                             req = result.get("request")
                             if getattr(req, "_is_anthropic", False):
-                                self._anthropic_prompt_cache = {
-                                    "prompt_tokens": result["original_prompt"],
+                                op = result["original_prompt"]
+                                fp = tuple(op[:50])
+                                self._anthropic_prompt_caches[fp] = {
+                                    "cache_key": list(result["cache_key"]),
+                                    "prompt_len": len(op),
                                     "n_messages": req._n_messages,
                                 }
+                                if len(self._anthropic_prompt_caches) > 8:
+                                    oldest = next(iter(self._anthropic_prompt_caches))
+                                    del self._anthropic_prompt_caches[oldest]
                             del batch_results[r.uid]
 
                         if result["ctx"]._should_stop:
@@ -1077,10 +1092,15 @@ class ResponseGenerator:
 
             # Update Anthropic prompt cache for prefix reuse
             if getattr(request, "_is_anthropic", False):
-                self._anthropic_prompt_cache = {
-                    "prompt_tokens": list(prompt),
+                fp = tuple(prompt[:50])
+                self._anthropic_prompt_caches[fp] = {
+                    "cache_key": list(cache_key),
+                    "prompt_len": len(prompt),
                     "n_messages": request._n_messages,
                 }
+                if len(self._anthropic_prompt_caches) > 8:
+                    oldest = next(iter(self._anthropic_prompt_caches))
+                    del self._anthropic_prompt_caches[oldest]
 
         except Exception as e:
             rqueue.put(e)
